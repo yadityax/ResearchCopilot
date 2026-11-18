@@ -11,7 +11,7 @@ data:
   CHROMA_PORT: "8001"
   DYNAMODB_ENDPOINT_URL: "http://10.6.0.69:8002"
   OLLAMA_BASE_URL: "http://172.22.0.1:11436"
-  OLLAMA_MODEL: "qwen3.5:35b"
+  OLLAMA_MODEL: "qwen3.8:latest"
   MLFLOW_TRACKING_URI: "http://10.6.0.69:5000"
   MLFLOW_EXPERIMENT_NAME: "researchcopilot"
   EMBEDDING_MODEL: "sentence-transformers/all-MiniLM-L6-v2"

@@ -8,7 +8,7 @@ chunking:
   chunk_overlap: 32
 
 llm:
-  model: qwen3.5:35b
+  model: qwen3.8:latest
   base_url: http://localhost:11434
   num_predict: 1024
 

@@ -10,10 +10,10 @@ tested and deployed by GitHub Actions to Kubernetes, and monitored with Promethe
 
 **In one paragraph.** A FastAPI backend exposes 16 REST endpoints (`/api/v1/...`) for paper search, PDF/text ingestion,
 retrieval, RAG question answering, long-form report generation and session memory. Text is embedded with
-`all-MiniLM-L6-v2` (384-dim), stored in ChromaDB, and answered by Qwen 3.5 (35B) served locally through Ollama. A query is
+`all-MiniLM-L6-v2` (384-dim), stored in ChromaDB, and answered by Qwen 3.8 (27B, 4-bit Q4_K_M) served locally through Ollama. A query is
 first rewritten by the LLM into search terms, a retrieval query, a well-formed question and (if one is named) the paper's
 official title, then answered from a paper-scoped + general retrieval. Conversation history is written to DynamoDB and ChromaDB, and semantic search over it is
-re-ranked with an exponential recency decay. A GitHub Actions pipeline lints and tests every push (71 pytest tests) and, on
+re-ranked with an exponential recency decay. A GitHub Actions pipeline lints and tests every push (87 pytest tests) and, on
 `main`, builds and pushes a Docker image and rolls it out to a Kubernetes cluster that autoscales between 2 and 10 pods.
 A small labelled benchmark (32 questions over 12 arXiv papers, see [Evaluation](#evaluation)) measures retrieval and answer
 quality; the limitations are listed under [Caveats](#caveats).
@@ -43,27 +43,58 @@ ResearchCopilot targets three things:
 |                                                                               |
 |  routers:  papers  embeddings  rag  memory  pipeline  report                  |
 |                                                                               |
-|  RAGService --> LLMService.rewrite_query --> EmbeddingService --> VectorDB    |
+|  RAGService: LangGraph StateGraph                                             |
+|    load_memory -> rewrite -> [ensure_paper] -> retrieve -> generate -> save    |
+|    (LCEL rewrite chain, ChatOllama, HuggingFaceEmbeddings, chat history)       |
 |      |                                                     |                  |
 |      |            hybrid retrieval (paper-specific + general)                  |
 |      v                                                                        |
-|  LLMService.generate_long_answer (multi-pass)      MemoryService              |
+|  LLMService (ChatOllama, multi-pass)   MemoryService (BaseChatMessageHistory)  |
 +------+----------------+-----------------+----------------+--------------------+
        |                |                 |                |
        v                v                 v                v
   Ollama (local)     ChromaDB          DynamoDB        arXiv + Semantic Scholar
-  Qwen 3.5 35B       research_papers   ResearchPapers  (paper search, authors)
+  Qwen 3.8 27B       research_papers   ResearchPapers  (paper search, authors)
                      adaptive_memory   UserSessions
                                        user_sessions
 
   Monitoring hub (nginx :9999) -> Grafana  Prometheus  MLflow  API docs
 ```
 
+### LangChain / LangGraph
+
+The backend is built on LangChain components, and the query flow is a LangGraph graph:
+
+| Concern | Implementation |
+|---|---|
+| Orchestration | `StateGraph` in `services/rag_graph.py`: six async nodes over a typed `RAGState`; the paper check is a conditional edge |
+| LLM | `ChatOllama` (temperature 0.3, top-p 0.9, `num_ctx` 8192, `reasoning=False`) |
+| Prompts | `ChatPromptTemplate`s in `services/prompts.py`; retrieved excerpts are marked as data, not instructions |
+| Query rewrite | LCEL chain `REWRITE_PROMPT | ChatOllama | QueryPlanParser` returning a validated Pydantic `QueryPlan` |
+| Continuation | a pass continues only when Ollama reports `done_reason == "length"`; the partial answer goes back as an `AIMessage` so the full context is kept |
+| Embeddings | `HuggingFaceEmbeddings` (MiniLM), exposed as a LangChain `Embeddings` object |
+| Chunking | `SentenceWindowSplitter`, a `TextSplitter` subclass |
+| Chat memory | `SessionChatHistory`, a `BaseChatMessageHistory` backed by DynamoDB through `MemoryService` |
+
+Choices made by measurement on the evaluation set:
+- **Labelled lines plus an output parser, not JSON structured output.** `with_structured_output(QueryPlan)` (Ollama JSON
+  schema mode) lowered Recall@5 from 0.72 to 0.56 in a fresh-rewrite run and once looped on a list of numbers.
+- **The existing chunker, wrapped as a LangChain splitter.** `RecursiveCharacterTextSplitter` scored lower in every
+  configuration tried (Recall@5 0.63–0.72 against 0.75–0.78), including one that measures length in MiniLM tokens and
+  therefore never truncates.
+- **History in DynamoDB, not in process.** `InMemoryChatMessageHistory` or LangGraph's `InMemorySaver` would lose
+  conversations on a pod restart and would not be shared between the 2–10 replicas.
+- **ChromaDB stays on its own client.** `langchain-chroma` requires chromadb 1.x; upgrading the client and the server
+  together is a separate change.
+
+`langchain_version/` is a smaller standalone version of the same pipeline (LCEL chain plus a tool-calling LangGraph agent)
+with its own index and demo.
+
 ### What happens on `POST /rag/query`
 
 1. **Load memory first.** With `use_memory` and a `session_id`, the last 6 turns are read (chronologically, from DynamoDB) so the
    rewrite step can see them.
-2. **Rewrite the query.** One few-shot LLM call returns five fields: `SEARCH` (broad keywords for paper discovery), `RETRIEVE`
+2. **Rewrite the query.** One few-shot LLM call (an LCEL chain ending in `QueryPlanParser`) returns five fields: `SEARCH` (broad keywords for paper discovery), `RETRIEVE`
    (terms that would appear *inside* the relevant section, e.g. "W0 BA low-rank decomposition delta W"), `QUESTION` (a
    well-formed question), `PAPER` (a named paper such as LoRA or DDPM, or `NONE`) and `TITLE` (that paper's official title).
    Conversation history is used to expand short follow-ups. If the call fails, the raw query is used throughout. On the
@@ -77,7 +108,8 @@ ResearchCopilot targets three things:
    capped at 12. (This is metadata-filtered + unfiltered dense search, not the BM25 + dense "hybrid search" of the IR literature.)
 5. **Multi-pass generation.** The prompt contains the numbered chunks, the conversation history and formatting rules
    (LaTeX equations, each written once). Each Ollama call is capped at 1,024 new tokens (8,192-token context, temperature 0.3).
-   If the answer does not end on sentence-final punctuation, up to two continuation passes resume from the last 600 characters.
+   If Ollama reports that it stopped at the token limit (`done_reason == "length"`), up to two continuation passes follow, each
+   with the full prompt, the partial answer and a "continue" turn.
 6. **Write back.** The user turn and the answer are stored in memory. This step is best-effort: a storage failure is logged and the
    answer is still returned.
 7. **Instrument.** Retrieval, generation and total latency go to Prometheus histograms and MLflow.
@@ -258,7 +290,7 @@ fix.
 
 ## Testing
 
-71 pytest tests in five files, written day by day as the system was built. Ollama, DynamoDB and the ChromaDB server are replaced with
+87 pytest tests in six files: five written day by day as the system was built, plus one for the LangChain layer. Ollama, DynamoDB and the ChromaDB server are replaced with
 `unittest.mock`, so no running services are needed.
 
 | File | Tests | Covers |
@@ -268,6 +300,7 @@ fix.
 | `tests/test_day3.py` | 13 | RAG, memory, report generation |
 | `tests/test_day4.py` | 23 | API endpoints and the route inventory |
 | `tests/test_day5.py` | 10 | regressions: time-ordered memory, session isolation, paper lookup, deterministic embeddings, chunk size |
+| `tests/test_langchain.py` | 16 | rewrite chain and parser (with `FakeListChatModel`), fallbacks, `done_reason` continuation, chat history adapter, splitter, LangGraph routing |
 
 These tests check the service plumbing (contracts, fallbacks, routing). Answer quality is measured separately by the
 [evaluation](#evaluation), which needs Ollama and is not part of CI.
@@ -279,7 +312,8 @@ pytest tests/ -v
 ## Caveats
 
 - **Small evaluation.** 32 hand-labelled questions over 12 papers: one question moves Recall@5 by about 3 points, and query rewriting
-  is sampled at temperature 0.3, so differences of a few points are within noise. Generation is graded by the same local model that
+  is sampled at temperature 0.3, so differences of a few points are within noise. The reported retrieval numbers use one cached set of
+  rewrites; four fresh rewrite runs on the same index gave Recall@5 between 0.59 and 0.72 (paper-scoped). Generation is graded by the same local model that
   produced the answers. There is no load test behind the autoscaling settings.
 - **No authentication.** The API has no auth layer, and `session_id` / `user_id` are trusted from the request, so one caller can read
   another session's history. It is meant for a private network. Uploaded PDFs are parsed without sandboxing.
@@ -293,9 +327,9 @@ pytest tests/ -v
 - **Discovery is simple.** De-duplication is by exact title; there is no OCR for scanned PDFs, and PyMuPDF garbles many equations
   (subscripts and bars become loose characters); the query-rewrite prompt is tuned with a handful of examples, and a wrong
   `PAPER`/`TITLE` guess can trigger an unnecessary auto-ingest.
-- **Multi-pass generation is a heuristic.** Completeness is judged by the final character of the text, so a truncated answer that
-  happens to end in a period is treated as finished.
-- **Hardware.** The default model is a 35B-parameter Qwen served locally, so the LLM is the heaviest dependency and needs a large-memory
+- **Report length is a heuristic.** Answers continue only when Ollama reports `done_reason == "length"`, but long reports also stop
+  once the text ends on sentence-final punctuation, so a report can end before its word target.
+- **Hardware.** The default model is a 27B-parameter Qwen (about 17 GB at 4-bit) served locally, so the LLM is the heaviest dependency and needs a large-memory
   GPU. Change `OLLAMA_MODEL` to use a smaller model.
 
 ## Try it live
@@ -316,7 +350,7 @@ git clone https://github.com/yadityax/ResearchCopilot && cd ResearchCopilot
 pip install -r requirements.txt            # Python 3.12 is what CI and the image use
 cp .env.example .env                       # edit as needed
 
-ollama pull qwen3.5:35b                    # or set OLLAMA_MODEL to a smaller model
+ollama pull qwen3.8:latest                 # or set OLLAMA_MODEL to a smaller model
 
 bash scripts/start_local.sh                # ChromaDB, MLflow, backend, Streamlit
 ```
@@ -377,9 +411,13 @@ backend/
   models/mlp_models.py    EncoderMLP, SinusoidalMLP
   routers/                papers, embeddings, rag, memory, reports, ingest_pipeline
   services/
-    rag_service.py        query -> rewrite -> hybrid retrieval -> generation -> memory
-    llm_service.py        Ollama client, query rewriting, multi-pass generation, prompts
-    embedding_service.py  MiniLM + MLP projection
+    rag_service.py        runs the query graph; hybrid retrieval, metrics, reports
+    rag_graph.py          LangGraph StateGraph: memory -> rewrite -> [ensure paper] -> retrieve -> generate -> save
+    llm_service.py        ChatOllama, rewrite chain, multi-pass generation
+    prompts.py            ChatPromptTemplates, QueryPlan schema, QueryPlanParser
+    chat_history.py       BaseChatMessageHistory over the DynamoDB-backed memory service
+    text_splitter.py      SentenceWindowSplitter (LangChain TextSplitter)
+    embedding_service.py  MiniLM via HuggingFaceEmbeddings
     vector_db.py          ChromaDB client with local fallback
     dynamo_db.py          papers, sessions and user-session tables
     memory_service.py     dual-write memory, recency decay, forgetting
@@ -396,7 +434,8 @@ monitoring/               prometheus.yml, Grafana provisioning + dashboard, ngin
 docker/, Dockerfile       container builds (the root Dockerfile is used by CD)
 docker-compose.yml        supporting services
 .github/workflows/        ci.yml, cd.yml
-tests/                    71 tests (test_day1 ... test_day5)
+tests/                    87 tests (test_day1 ... test_day5, test_langchain)
+langchain_version/        standalone LCEL chain + LangGraph agent version of the pipeline
 eval/                     questions.json (labelled benchmark), run_eval.py, results/ (report.md and raw outputs)
 scripts/                  start_local.sh, ingest_arxiv.py, ingest_foundational_papers.py, demo.py, init_db.py
 params.yaml, dvc.yaml     tracked pipeline parameters

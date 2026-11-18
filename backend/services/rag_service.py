@@ -1,11 +1,13 @@
 """
 RAG Service — full pipeline from query to LLM-grounded answer.
-Pipeline:
-  1. Rewrite user query (LLM) → clean search terms + well-formed question
-  2. Embed the rewritten search query → ChromaDB retrieval
-  3. Load session memory
-  4. Multi-pass LLM generation (continues if answer is truncated)
-  5. Store Q&A turn in memory
+The query flow runs as a LangGraph StateGraph (backend/services/rag_graph.py):
+  1. Load session memory (SessionChatHistory, a BaseChatMessageHistory over DynamoDB)
+  2. Rewrite the query with the history (LCEL: prompt | ChatOllama | QueryPlanParser)
+  3. If a specific paper is named and missing, auto-ingest it from arXiv (conditional edge)
+  4. Embed the retrieval query → hybrid ChromaDB retrieval (paper-scoped + general)
+  5. Multi-pass generation (continues while Ollama reports done_reason == "length")
+  6. Store the Q&A turn in memory
+This class owns the components, metrics and the hybrid retrieval the graph's nodes call.
 """
 import time
 import uuid
@@ -24,6 +26,7 @@ from backend.services.memory_service import MemoryService
 from backend.services.llm_service import LLMService
 from backend.services.mlflow_service import MLflowService
 from backend.services.dynamo_db import DynamoDBService
+from backend.services.rag_graph import build_rag_graph
 
 
 class RAGService:
@@ -36,75 +39,33 @@ class RAGService:
         self._llm = LLMService(settings)
         self._dynamo = DynamoDBService(settings)
         self._mlflow = MLflowService(settings.mlflow_tracking_uri, settings.mlflow_experiment_name)
+        self._graph = None
 
     # ── RAG Query ──────────────────────────────────────────────────────────
+
+    @property
+    def graph(self):
+        """The compiled LangGraph for the query flow (built on first use)."""
+        if self._graph is None:
+            self._graph = build_rag_graph(self)
+        return self._graph
 
     async def query(self, request: RAGQueryRequest) -> RAGQueryResponse:
         t_total = time.perf_counter()
         session_id = request.session_id or str(uuid.uuid4())
 
-        # 1. Load memory FIRST so rewrite_query can contextualise follow-up questions
-        memory_context = ""
-        if request.use_memory and request.session_id:
-            from backend.models.schemas import MemoryRetrieveRequest
-            mem_response = await self._memory_svc.retrieve(
-                MemoryRetrieveRequest(session_id=request.session_id, limit=6)
-            )
-            if mem_response.entries:
-                memory_context = "\n".join(
-                    f"{e.role.capitalize()}: {e.content[:300]}"
-                    for e in mem_response.entries
-                )
-
-        # 2. Rewrite query with memory context so short follow-ups ("give equation",
-        #    "explain more") are expanded using the conversation history.
-        rewritten = await self._llm.rewrite_query(request.query, memory_context=memory_context)
-        retrieval_query = rewritten["retrieval_query"]
-        answer_question = rewritten["answer_question"]
-        paper_name = rewritten.get("paper_name")
-        paper_title = rewritten.get("paper_title")
-
-        # 2b. Auto-ingest: if a specific paper is detected but not in DB, fetch & ingest it
-        if paper_name:
-            existing = await self._dynamo.find_papers(paper_name, paper_title)
-            if not existing:
-                logger.info(f"[RAGService] '{paper_name}' not in DB — auto-ingesting...")
-                try:
-                    from backend.services.ingest_pipeline import IngestPipeline
-                    pipeline = IngestPipeline(self.settings)
-                    await pipeline.search_and_ingest(
-                        query=paper_title or rewritten["search_query"],
-                        max_papers=3,
-                    )
-                    logger.info(f"[RAGService] auto-ingest complete for '{paper_name}'")
-                except Exception as e:
-                    logger.warning(f"[RAGService] auto-ingest failed (non-fatal): {e}")
-
-        # 3. Embed the content-specific retrieval query
-        query_embedding = await self._embedding_svc.embed_single(retrieval_query)
-        retrieval_start = time.perf_counter()
-
-        # 4. Hybrid retrieval: general + paper-specific if a paper was detected
-        chunks = await self._hybrid_retrieve(
-            query_embedding=query_embedding,
-            paper_name=paper_name,
-            paper_title=paper_title,
-            top_k=max(request.top_k, 8),
-            filter_paper_ids=request.paper_ids,
-        )
-        retrieval_ms = (time.perf_counter() - retrieval_start) * 1000
-        logger.debug(f"[RAGService] retrieved {len(chunks)} chunks in {retrieval_ms:.1f}ms")
-
-        # 5. Multi-pass generation with the well-formed question
-        t_gen = time.perf_counter()
-        answer = await self._llm.generate_long_answer(
-            query=answer_question,
-            context_chunks=chunks,
-            memory_context=memory_context,
-            max_passes=3,
-        )
-        generation_ms = (time.perf_counter() - t_gen) * 1000
+        state = await self.graph.ainvoke({
+            "query": request.query,
+            "session_id": session_id,
+            "load_history": bool(request.use_memory and request.session_id),
+            "user_id": request.user_id,
+            "top_k": request.top_k,
+            "paper_ids": request.paper_ids,
+        })
+        chunks, answer = state["chunks"], state["answer"]
+        retrieval_ms, generation_ms = state["retrieval_ms"], state["generation_ms"]
         total_ms = (time.perf_counter() - t_total) * 1000
+        logger.debug(f"[RAGService] retrieved {len(chunks)} chunks in {retrieval_ms:.1f}ms")
         self._mlflow.log_rag_query(request.query, len(chunks), retrieval_ms, generation_ms, total_ms)
 
         # Prometheus metrics
@@ -120,21 +81,6 @@ class RAGService:
             RAG_SOURCES.observe(len(chunks))
         except Exception:
             pass
-
-        # 6. Store Q&A turn in memory (original query for natural history)
-        try:
-            from backend.models.schemas import MemoryStoreRequest
-            await self._memory_svc.store(MemoryStoreRequest(
-                session_id=session_id, role="user", content=request.query
-            ))
-            await self._memory_svc.store(MemoryStoreRequest(
-                session_id=session_id, role="assistant", content=answer
-            ))
-            # Update session activity counter (for users who registered the session)
-            if request.user_id:
-                await self._dynamo.update_session_activity(request.user_id, session_id)
-        except Exception as e:
-            logger.warning(f"[RAGService] memory store failed (non-fatal): {e}")
 
         return RAGQueryResponse(
             query=request.query,

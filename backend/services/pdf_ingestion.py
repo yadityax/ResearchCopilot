@@ -6,8 +6,7 @@ and stores embeddings + metadata into ChromaDB / DynamoDB.
 import asyncio
 import hashlib
 import re
-from pathlib import Path
-from typing import List, Tuple
+from typing import List
 
 import pdfplumber
 try:
@@ -19,6 +18,7 @@ from loguru import logger
 
 from backend.config import Settings
 from backend.models.schemas import IngestRequest, IngestResponse
+from backend.services.text_splitter import SentenceWindowSplitter
 
 
 class PDFIngestionService:
@@ -232,53 +232,26 @@ class PDFIngestionService:
 
     def _split_into_chunks(self, text: str, paper_id: str) -> List[dict]:
         """
-        Sliding-window character chunking with overlap.
-        Returns list of chunk dicts ready for ChromaDB storage.
+        Split with SentenceWindowSplitter (a LangChain TextSplitter; chunk_size / chunk_overlap from the
+        config are in tokens, ~4 characters each). Returns list of chunk dicts ready for ChromaDB storage.
         """
-        # Approximate char budget (1 token ≈ 4 chars)
-        char_size = self.chunk_size * 4
-        char_overlap = self.chunk_overlap * 4
-
+        splitter = SentenceWindowSplitter(chunk_size=self.chunk_size * 4, chunk_overlap=self.chunk_overlap * 4)
         chunks = []
-        start = 0
-        idx = 0
-
-        while start < len(text):
-            end = start + char_size
-
-            # Try to break at sentence boundary
-            if end < len(text):
-                # Look for sentence end within last 20% of chunk
-                search_start = end - char_size // 5
-                match = None
-                for pattern in [r'\.\s+', r'\n\n', r'\n']:
-                    m = re.search(pattern, text[search_start:end])
-                    if m:
-                        end = search_start + m.end()
-                        break
-
-            chunk_text = text[start:end].strip()
-            if len(chunk_text) > 50:  # skip tiny trailing chunks
-                chunk_id = self._chunk_id(paper_id, idx)
-                chunks.append({
-                    "chunk_id": chunk_id,
+        for start, end, chunk_text in splitter.split_with_offsets(text):
+            idx = len(chunks)
+            chunks.append({
+                "chunk_id": self._chunk_id(paper_id, idx),
+                "paper_id": paper_id,
+                "text": chunk_text,
+                "chunk_index": idx,
+                "metadata": {
                     "paper_id": paper_id,
-                    "text": chunk_text,
+                    "paper_title": self._current_title,  # set before call
                     "chunk_index": idx,
-                    "metadata": {
-                        "paper_id": paper_id,
-                        "paper_title": self._current_title,  # set before call
-                        "chunk_index": idx,
-                        "char_start": start,
-                        "char_end": end,
-                    },
-                })
-                idx += 1
-
-            start = end - char_overlap
-            if start >= len(text):
-                break
-
+                    "char_start": start,
+                    "char_end": end,
+                },
+            })
         return chunks
 
     # ── Utilities ──────────────────────────────────────────────────────────

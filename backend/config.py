@@ -36,7 +36,7 @@ class Settings(BaseSettings):
 
     # Ollama / LLM
     ollama_base_url: str = "http://localhost:11434"
-    ollama_model: str = "qwen3.5:35b"
+    ollama_model: str = "qwen3.8:latest"   # Qwen 3.8, 27B, Q4_K_M (~17 GB)
 
     # Embeddings
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"

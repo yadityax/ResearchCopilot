@@ -21,7 +21,7 @@ docker compose up --build -d
 echo "  → Waiting for services to be healthy..."
 sleep 10
 
-OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3.5:latest}"
+OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3.8:latest}"
 echo "  → Pulling '${OLLAMA_MODEL}' inside Ollama container..."
 docker exec researchcopilot_ollama ollama pull "${OLLAMA_MODEL}" || \
     echo "  ⚠  Ollama pull failed — RAG will use fallback responses."

@@ -1,6 +1,8 @@
 """
 Embedding Service
-Uses pretrained sentence-transformers/all-MiniLM-L6-v2 (384-dim, L2-normalised).
+Uses pretrained sentence-transformers/all-MiniLM-L6-v2 (384-dim, L2-normalised) through LangChain's
+HuggingFaceEmbeddings, so the same model object can be handed to any LangChain component that takes an
+`Embeddings` (vector stores, retrievers, semantic splitters).
 
 The EncoderMLP / SinusoidalMLP projection (backend/models/mlp_models.py) is intentionally NOT
 applied. Untrained, those layers were re-initialised randomly in every process, so each pod and
@@ -13,7 +15,7 @@ import time
 from typing import List
 
 import torch
-from sentence_transformers import SentenceTransformer
+from langchain_huggingface import HuggingFaceEmbeddings
 from loguru import logger
 
 from backend.config import Settings
@@ -25,7 +27,7 @@ class EmbeddingService:
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self._model: SentenceTransformer | None = None
+        self._model: HuggingFaceEmbeddings | None = None
         self._device = "cuda" if torch.cuda.is_available() else "cpu"
         self._mlflow = MLflowService(settings.mlflow_tracking_uri, settings.mlflow_experiment_name)
 
@@ -34,14 +36,21 @@ class EmbeddingService:
     def _load_models(self):
         if self._model is None:
             logger.info(f"[EmbeddingService] Loading {self.settings.embedding_model}")
-            self._model = SentenceTransformer(
-                self.settings.embedding_model,
-                device=self._device,
-                token=False,   # don't use cached/expired HF token; model is public
+            self._model = HuggingFaceEmbeddings(
+                model_name=self.settings.embedding_model,
+                # token=False: don't use a cached/expired HF token; the model is public
+                model_kwargs={"device": self._device, "token": False},
+                encode_kwargs={"batch_size": 32, "normalize_embeddings": True},
             )
             logger.info(f"[EmbeddingService] Model loaded on {self._device}")
 
     # ── Public ─────────────────────────────────────────────────────────────
+
+    @property
+    def embeddings(self) -> HuggingFaceEmbeddings:
+        """The LangChain Embeddings object, for LangChain components."""
+        self._load_models()
+        return self._model
 
     async def embed_batch(self, texts: List[str]) -> List[List[float]]:
         """Embed a list of texts → 384-dim normalised vectors."""
@@ -77,15 +86,5 @@ class EmbeddingService:
 
     def _embed_sync(self, texts: List[str]) -> List[List[float]]:
         self._load_models()
-
         with torch.no_grad():
-            embeddings = self._model.encode(
-                texts,
-                batch_size=32,
-                show_progress_bar=False,
-                convert_to_tensor=True,
-                device=self._device,
-                normalize_embeddings=True,
-            )  # shape: (N, 384)
-
-        return embeddings.cpu().numpy().tolist()
+            return self._model.embed_documents(texts)  # shape: (N, 384)

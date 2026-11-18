@@ -369,7 +369,7 @@ def paper_discovery_fn(message: str, history: list, session_id: str, user_id: st
 
     answer = rag.get("answer", "").strip() or "The model is warming up — please try again in a moment."
     sources = rag.get("sources", [])
-    model = "qwen3.5:0.8b"
+    model = rag.get("model_used", "unknown")
 
     footer = f"\n\n---\n_Model: `{model}` · Sources: {len(sources)}_"
     if papers:
@@ -425,7 +425,7 @@ def rag_fn(message: str, history: list, session_id: str, user_id: str, top_k: in
     history[-1]["content"] = (
         _clean_report(answer)
         + _fmt_sources(sources)
-        + f"\n\n---\n_Model: `qwen3.5:0.8b` · Sources: {len(sources)}_"
+        + f"\n\n---\n_Model: `{result.get('model_used', 'unknown')}` · Sources: {len(sources)}_"
     )
     yield history
 
